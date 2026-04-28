@@ -1,9 +1,15 @@
 package de.arvato.systems.build.progress;
 
+import java.time.Duration;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
 import javax.inject.Named;
 import javax.inject.Singleton;
 import org.apache.maven.eventspy.EventSpy;
@@ -18,9 +24,13 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
     private static final String ENABLED_PROPERTY = "wt.progress.enabled";
     private static final String INCLUDE_POM_PROJECTS_PROPERTY = "wt.progress.includePomProjects";
     private static final String CLEAR_ON_END_PROPERTY = "wt.progress.clearOnEnd";
+    private static final String TITLE_ENABLED_PROPERTY = "wt.progress.title.enabled";
+    private static final String TITLE_PREFIX_PROPERTY = "wt.progress.title.prefix";
+    private static final String TITLE_RESET_VALUE_PROPERTY = "wt.progress.title.resetValue";
     private static final int STATE_HIDE = 0;
     private static final int STATE_DEFAULT = 1;
     private static final int STATE_ERROR = 2;
+    private static final long NANOS_PER_SECOND = TimeUnit.SECONDS.toNanos(1L);
 
     private final Object lock = new Object();
     private final Set<String> completedProjects = new LinkedHashSet<>();
@@ -28,16 +38,30 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
     private boolean enabled;
     private boolean includePomProjects;
     private boolean clearOnEnd;
+    private boolean titleEnabled;
     private boolean buildFailed;
+    private boolean sessionActive;
     private int totalProjects;
     private int lastState = -1;
     private int lastPercent = -1;
+    private long sessionStartNanos;
+    private long completedProjectDurationNanos;
+    private long activeProjectStartNanos;
+    private String activeProjectKey;
+    private String activeProjectLabel;
+    private String titlePrefix;
+    private String titleResetValue;
+    private String lastTitle;
+    private ScheduledExecutorService titleUpdater;
 
     @Override
     public void init(final Context context) {
         enabled = readBooleanProperty(ENABLED_PROPERTY, System.getenv("WT_SESSION") != null);
         includePomProjects = readBooleanProperty(INCLUDE_POM_PROJECTS_PROPERTY, false);
-        clearOnEnd = readBooleanProperty(CLEAR_ON_END_PROPERTY, false);
+        clearOnEnd = readBooleanProperty(CLEAR_ON_END_PROPERTY, true);
+        titleEnabled = readBooleanProperty(TITLE_ENABLED_PROPERTY, true);
+        titlePrefix = System.getProperty(TITLE_PREFIX_PROPERTY, "Maven build");
+        titleResetValue = System.getProperty(TITLE_RESET_VALUE_PROPERTY, "");
     }
 
     @Override
@@ -48,6 +72,7 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
 
         switch (executionEvent.getType()) {
             case SessionStarted -> onSessionStarted(executionEvent.getSession());
+            case ProjectStarted -> onProjectStarted(executionEvent.getProject());
             case ProjectSucceeded -> onProjectCompleted(executionEvent.getProject(), false);
             case ProjectFailed -> onProjectCompleted(executionEvent.getProject(), true);
             case SessionEnded -> onSessionEnded();
@@ -60,20 +85,41 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
     @Override
     public void close() {
         synchronized (lock) {
+            stopTitleUpdater();
+            resetTerminalState();
             resetState();
         }
     }
 
     private void onSessionStarted(final MavenSession session) {
         synchronized (lock) {
-            completedProjects.clear();
-            buildFailed = false;
+            stopTitleUpdater();
+            resetState();
+            sessionActive = true;
             totalProjects = trackedProjects(session).size();
-            lastState = -1;
-            lastPercent = -1;
             if (totalProjects > 0) {
+                sessionStartNanos = System.nanoTime();
                 emitProgress(STATE_DEFAULT, 0);
+                emitTitle(buildTitle(sessionStartNanos));
+                startTitleUpdater();
             }
+        }
+    }
+
+    private void onProjectStarted(final MavenProject project) {
+        if (project == null) {
+            return;
+        }
+
+        synchronized (lock) {
+            if (!isTrackedProject(project) || completedProjects.contains(projectKey(project))) {
+                return;
+            }
+
+            activeProjectKey = projectKey(project);
+            activeProjectLabel = project.getArtifactId();
+            activeProjectStartNanos = System.nanoTime();
+            emitTitle(buildTitle(activeProjectStartNanos));
         }
     }
 
@@ -91,21 +137,21 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
                 return;
             }
 
+            recordCompletedProjectDuration(project);
             buildFailed = buildFailed || failed;
             emitProgress(buildFailed ? STATE_ERROR : STATE_DEFAULT, calculatePercent());
+            emitTitle(buildTitle(System.nanoTime()));
         }
     }
 
     private void onSessionEnded() {
         synchronized (lock) {
-            if (totalProjects <= 0) {
-                return;
+            stopTitleUpdater();
+            if (totalProjects > 0) {
+                emitTitle(buildTitle(System.nanoTime()));
             }
-
-            emitProgress(buildFailed ? STATE_ERROR : STATE_DEFAULT, 100);
-            if (clearOnEnd) {
-                emitProgress(STATE_HIDE, 0);
-            }
+            resetTerminalState();
+            resetState();
         }
     }
 
@@ -129,16 +175,173 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
         return includePomProjects || !"pom".equals(project.getPackaging());
     }
 
+    private void recordCompletedProjectDuration(final MavenProject project) {
+        final long now = System.nanoTime();
+        final String completedKey = projectKey(project);
+
+        if (completedKey.equals(activeProjectKey) && activeProjectStartNanos > 0L) {
+            completedProjectDurationNanos += Math.max(0L, now - activeProjectStartNanos);
+            activeProjectKey = null;
+            activeProjectLabel = null;
+            activeProjectStartNanos = 0L;
+            return;
+        }
+
+        final long averageDuration = averageProjectDurationNanos(now);
+        if (averageDuration > 0L) {
+            completedProjectDurationNanos += averageDuration;
+        }
+    }
+
     private void emitProgress(final int state, final int percent) {
         final int boundedPercent = Math.max(0, Math.min(100, percent));
         if (state == lastState && boundedPercent == lastPercent) {
             return;
         }
 
-        System.out.print("\u001B]9;4;" + state + ";" + boundedPercent + "\u0007");
-        System.out.flush();
+        emitSequence("9;4;" + state + ";" + boundedPercent);
         lastState = state;
         lastPercent = boundedPercent;
+    }
+
+    private void emitTitle(final String title) {
+        if (!titleEnabled || Objects.equals(title, lastTitle)) {
+            return;
+        }
+
+        emitSequence("0;" + title);
+        lastTitle = title;
+    }
+
+    private void emitSequence(final String payload) {
+        System.out.print("\u001B]" + payload + "\u0007");
+        System.out.flush();
+    }
+
+    private String buildTitle(final long now) {
+        final String percent = String.format(Locale.ROOT, "%.1f%%", calculateDisplayedPercent(now));
+        final String eta = formatEta(now);
+        final String project = activeProjectLabel == null ? "" : " | " + activeProjectLabel;
+        return titlePrefix + " | " + percent + " | ETA " + eta + project;
+    }
+
+    private double calculateDisplayedPercent(final long now) {
+        if (totalProjects <= 0) {
+            return 0.0d;
+        }
+
+        double completedUnits = completedProjects.size();
+        final double averageDuration = averageProjectDurationNanos(now);
+        if (activeProjectStartNanos > 0L && averageDuration > 0.0d) {
+            final double activeElapsed = Math.max(0L, now - activeProjectStartNanos);
+            completedUnits += Math.min(0.99d, activeElapsed / averageDuration);
+        }
+
+        return Math.min(100.0d, (completedUnits * 100.0d) / totalProjects);
+    }
+
+    private String formatEta(final long now) {
+        final long etaNanos = estimateRemainingNanos(now);
+        if (etaNanos < 0L) {
+            return "calculating...";
+        }
+        return formatDuration(Duration.ofNanos(etaNanos));
+    }
+
+    private long estimateRemainingNanos(final long now) {
+        final int completedCount = completedProjects.size();
+        if (totalProjects <= 0 || completedCount >= totalProjects) {
+            return 0L;
+        }
+
+        final long averageDuration = averageProjectDurationNanos(now);
+        if (averageDuration <= 0L) {
+            return -1L;
+        }
+
+        long remainingNanos = 0L;
+        final int remainingProjects = totalProjects - completedCount;
+        if (activeProjectStartNanos > 0L && remainingProjects > 0) {
+            final long activeElapsed = Math.max(0L, now - activeProjectStartNanos);
+            remainingNanos += Math.max(0L, averageDuration - activeElapsed);
+            remainingNanos += (long) Math.max(0, remainingProjects - 1) * averageDuration;
+            return remainingNanos;
+        }
+
+        remainingNanos += (long) remainingProjects * averageDuration;
+        return remainingNanos;
+    }
+
+    private long averageProjectDurationNanos(final long now) {
+        final int completedCount = completedProjects.size();
+        if (completedCount > 0 && completedProjectDurationNanos > 0L) {
+            return Math.max(1L, completedProjectDurationNanos / completedCount);
+        }
+        if (activeProjectStartNanos > 0L) {
+            return Math.max(1L, now - activeProjectStartNanos);
+        }
+        if (sessionStartNanos > 0L) {
+            return Math.max(1L, now - sessionStartNanos);
+        }
+        return 0L;
+    }
+
+    private String formatDuration(final Duration duration) {
+        final long totalSeconds = Math.max(0L, duration.toSeconds());
+        final long hours = totalSeconds / 3600L;
+        final long minutes = (totalSeconds % 3600L) / 60L;
+        final long seconds = totalSeconds % 60L;
+
+        if (hours > 0L) {
+            return String.format(Locale.ROOT, "%d:%02d:%02d", hours, minutes, seconds);
+        }
+        return String.format(Locale.ROOT, "%02d:%02d", minutes, seconds);
+    }
+
+    private void startTitleUpdater() {
+        if (!titleEnabled || totalProjects <= 0 || titleUpdater != null) {
+            return;
+        }
+
+        final ThreadFactory threadFactory = runnable -> {
+            final Thread thread = new Thread(runnable, "wt-progress-title-updater");
+            thread.setDaemon(true);
+            return thread;
+        };
+
+        titleUpdater = Executors.newSingleThreadScheduledExecutor(threadFactory);
+        titleUpdater.scheduleAtFixedRate(this::emitPeriodicTitleUpdate, 1L, 1L, TimeUnit.SECONDS);
+    }
+
+    private void stopTitleUpdater() {
+        if (titleUpdater == null) {
+            return;
+        }
+
+        titleUpdater.shutdownNow();
+        titleUpdater = null;
+    }
+
+    private void emitPeriodicTitleUpdate() {
+        synchronized (lock) {
+            if (!sessionActive || totalProjects <= 0) {
+                return;
+            }
+            emitTitle(buildTitle(System.nanoTime()));
+        }
+    }
+
+    private void resetTerminalState() {
+        if (!sessionActive) {
+            return;
+        }
+
+        if (clearOnEnd) {
+            emitProgress(STATE_HIDE, 0);
+        }
+        if (titleEnabled) {
+            emitTitle(titleResetValue);
+        }
     }
 
     private boolean readBooleanProperty(final String name, final boolean defaultValue) {
@@ -152,9 +355,16 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
     private void resetState() {
         completedProjects.clear();
         buildFailed = false;
+        sessionActive = false;
         totalProjects = 0;
         lastState = -1;
         lastPercent = -1;
+        sessionStartNanos = 0L;
+        completedProjectDurationNanos = 0L;
+        activeProjectStartNanos = 0L;
+        activeProjectKey = null;
+        activeProjectLabel = null;
+        lastTitle = null;
     }
 }
 
