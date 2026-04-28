@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component-set>
+  <components>
+    <component>
+      <role>org.apache.maven.eventspy.EventSpy</role>
+      <role-hint>windows-terminal-progress</role-hint>
+      <implementation>de.arvato.systems.build.progress.WindowsTerminalProgressEventSpy</implementation>
+      <instantiation-strategy>singleton</instantiation-strategy>
+      <description>Emits Windows Terminal OSC 9;4 progress updates for Maven reactor builds.</description>
+    </component>
+  </components>
+</component-set>
+
