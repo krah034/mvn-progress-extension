@@ -5,6 +5,7 @@
       <role>org.apache.maven.eventspy.EventSpy</role>
       <role-hint>windows-terminal-progress</role-hint>
       <implementation>de.arvato.systems.build.progress.WindowsTerminalProgressEventSpy</implementation>
+      <isolated-realm>false</isolated-realm>
       <instantiation-strategy>singleton</instantiation-strategy>
       <description>Emits Windows Terminal OSC 9;4 progress updates for Maven reactor builds.</description>
     </component>

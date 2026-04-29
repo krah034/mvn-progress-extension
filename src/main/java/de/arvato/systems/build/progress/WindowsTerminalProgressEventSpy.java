@@ -5,20 +5,17 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
-import javax.inject.Named;
-import javax.inject.Singleton;
 import org.apache.maven.eventspy.EventSpy;
 import org.apache.maven.execution.ExecutionEvent;
 import org.apache.maven.execution.MavenSession;
 import org.apache.maven.project.MavenProject;
 
-@Named("windows-terminal-progress")
-@Singleton
 public final class WindowsTerminalProgressEventSpy implements EventSpy {
 
     private static final String ENABLED_PROPERTY = "wt.progress.enabled";
@@ -30,8 +27,6 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
     private static final int STATE_HIDE = 0;
     private static final int STATE_DEFAULT = 1;
     private static final int STATE_ERROR = 2;
-    private static final long NANOS_PER_SECOND = TimeUnit.SECONDS.toNanos(1L);
-
     private final Object lock = new Object();
     private final Set<String> completedProjects = new LinkedHashSet<>();
 
@@ -56,26 +51,42 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
 
     @Override
     public void init(final Context context) {
-        enabled = readBooleanProperty(ENABLED_PROPERTY, System.getenv("WT_SESSION") != null);
-        includePomProjects = readBooleanProperty(INCLUDE_POM_PROJECTS_PROPERTY, false);
-        clearOnEnd = readBooleanProperty(CLEAR_ON_END_PROPERTY, true);
-        titleEnabled = readBooleanProperty(TITLE_ENABLED_PROPERTY, true);
-        titlePrefix = System.getProperty(TITLE_PREFIX_PROPERTY, "Maven build");
-        titleResetValue = System.getProperty(TITLE_RESET_VALUE_PROPERTY, "");
+        enabled = System.getenv("WT_SESSION") != null;
+        includePomProjects = false;
+        clearOnEnd = true;
+        titleEnabled = true;
+        titlePrefix = "Maven build";
+        titleResetValue = "";
     }
 
     @Override
     public void onEvent(final Object event) {
-        if (!(event instanceof ExecutionEvent executionEvent) || !enabled) {
+        if (!(event instanceof ExecutionEvent executionEvent)) {
             return;
         }
 
         switch (executionEvent.getType()) {
             case SessionStarted -> onSessionStarted(executionEvent.getSession());
-            case ProjectStarted -> onProjectStarted(executionEvent.getProject());
-            case ProjectSucceeded -> onProjectCompleted(executionEvent.getProject(), false);
-            case ProjectFailed -> onProjectCompleted(executionEvent.getProject(), true);
-            case SessionEnded -> onSessionEnded();
+            case ProjectStarted -> {
+                if (enabled) {
+                    onProjectStarted(executionEvent.getProject());
+                }
+            }
+            case ProjectSucceeded -> {
+                if (enabled) {
+                    onProjectCompleted(executionEvent.getProject(), false);
+                }
+            }
+            case ProjectFailed -> {
+                if (enabled) {
+                    onProjectCompleted(executionEvent.getProject(), true);
+                }
+            }
+            case SessionEnded -> {
+                if (enabled) {
+                    onSessionEnded();
+                }
+            }
             default -> {
                 // Ignore all other Maven events.
             }
@@ -93,8 +104,15 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
 
     private void onSessionStarted(final MavenSession session) {
         synchronized (lock) {
+            if (sessionActive) {
+                return;
+            }
             stopTitleUpdater();
             resetState();
+            reloadConfiguration(session);
+            if (!enabled) {
+                return;
+            }
             sessionActive = true;
             totalProjects = trackedProjects(session).size();
             if (totalProjects > 0) {
@@ -258,6 +276,9 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
         if (averageDuration <= 0L) {
             return -1L;
         }
+        if (completedCount == 0 && activeProjectStartNanos > 0L && averageDuration < TimeUnit.SECONDS.toNanos(1L)) {
+            return -1L;
+        }
 
         long remainingNanos = 0L;
         final int remainingProjects = totalProjects - completedCount;
@@ -278,10 +299,8 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
             return Math.max(1L, completedProjectDurationNanos / completedCount);
         }
         if (activeProjectStartNanos > 0L) {
-            return Math.max(1L, now - activeProjectStartNanos);
-        }
-        if (sessionStartNanos > 0L) {
-            return Math.max(1L, now - sessionStartNanos);
+            final long activeElapsed = now - activeProjectStartNanos;
+            return activeElapsed > 0L ? activeElapsed : 0L;
         }
         return 0L;
     }
@@ -344,8 +363,39 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
         }
     }
 
-    private boolean readBooleanProperty(final String name, final boolean defaultValue) {
-        return Boolean.parseBoolean(System.getProperty(name, Boolean.toString(defaultValue)));
+    private void reloadConfiguration(final MavenSession session) {
+        enabled = readBooleanProperty(session, ENABLED_PROPERTY, System.getenv("WT_SESSION") != null);
+        includePomProjects = readBooleanProperty(session, INCLUDE_POM_PROJECTS_PROPERTY, false);
+        clearOnEnd = readBooleanProperty(session, CLEAR_ON_END_PROPERTY, true);
+        titleEnabled = readBooleanProperty(session, TITLE_ENABLED_PROPERTY, true);
+        titlePrefix = readStringProperty(session, TITLE_PREFIX_PROPERTY, "Maven build");
+        titleResetValue = readStringProperty(session, TITLE_RESET_VALUE_PROPERTY, "");
+    }
+
+    private boolean readBooleanProperty(final MavenSession session, final String name, final boolean defaultValue) {
+        return Boolean.parseBoolean(readStringProperty(session, name, Boolean.toString(defaultValue)));
+    }
+
+    private String readStringProperty(final MavenSession session, final String name, final String defaultValue) {
+        final String userValue = readProperty(session.getUserProperties(), name);
+        if (userValue != null) {
+            return userValue;
+        }
+
+        final String systemValue = readProperty(session.getSystemProperties(), name);
+        if (systemValue != null) {
+            return systemValue;
+        }
+
+        return System.getProperty(name, defaultValue);
+    }
+
+    private String readProperty(final Properties properties, final String name) {
+        final String value = properties.getProperty(name);
+        if (value == null || value.isBlank()) {
+            return null;
+        }
+        return value;
     }
 
     private String projectKey(final MavenProject project) {
