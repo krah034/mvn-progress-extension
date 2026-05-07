@@ -11,6 +11,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.maven.eventspy.EventSpy;
 import org.apache.maven.execution.ExecutionEvent;
 import org.apache.maven.execution.MavenSession;
@@ -24,6 +25,10 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
     private static final String TITLE_ENABLED_PROPERTY = "wt.progress.title.enabled";
     private static final String TITLE_PREFIX_PROPERTY = "wt.progress.title.prefix";
     private static final String TITLE_RESET_VALUE_PROPERTY = "wt.progress.title.resetValue";
+    private static final String DEBUG_ENABLED_PROPERTY = "wt.progress.debug.enabled";
+    private static final String DEBUG_TITLE_PROPERTY = "wt.progress.debug.title";
+    private static final String TRACE_ENABLED_PROPERTY = "wt.progress.trace.enabled";
+    private static final AtomicBoolean ACTIVE_INSTANCE = new AtomicBoolean(false);
     private static final int STATE_HIDE = 0;
     private static final int STATE_DEFAULT = 1;
     private static final int STATE_ERROR = 2;
@@ -34,6 +39,9 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
     private boolean includePomProjects;
     private boolean clearOnEnd;
     private boolean titleEnabled;
+    private boolean debugEnabled;
+    private boolean traceEnabled;
+    private boolean instanceRegistered;
     private boolean buildFailed;
     private boolean sessionActive;
     private int totalProjects;
@@ -46,39 +54,49 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
     private String activeProjectLabel;
     private String titlePrefix;
     private String titleResetValue;
+    private String debugTitle;
     private String lastTitle;
     private ScheduledExecutorService titleUpdater;
 
     @Override
     public void init(final Context context) {
-        enabled = System.getenv("WT_SESSION") != null;
+        instanceRegistered = ACTIVE_INSTANCE.compareAndSet(false, true);
+        enabled = instanceRegistered && isWindowsTerminalEnvironment();
         includePomProjects = false;
         clearOnEnd = true;
         titleEnabled = true;
+        debugEnabled = false;
+        traceEnabled = false;
         titlePrefix = "Maven build";
         titleResetValue = "";
+        debugTitle = "WT progress debug";
     }
 
     @Override
     public void onEvent(final Object event) {
+        if (!instanceRegistered) {
+            return;
+        }
         if (!(event instanceof ExecutionEvent executionEvent)) {
             return;
         }
 
+        trace("event=" + executionEvent.getType());
+
         switch (executionEvent.getType()) {
             case SessionStarted -> onSessionStarted(executionEvent.getSession());
             case ProjectStarted -> {
-                if (enabled) {
+                if (enabled && !debugEnabled) {
                     onProjectStarted(executionEvent.getProject());
                 }
             }
             case ProjectSucceeded -> {
-                if (enabled) {
+                if (enabled && !debugEnabled) {
                     onProjectCompleted(executionEvent.getProject(), false);
                 }
             }
             case ProjectFailed -> {
-                if (enabled) {
+                if (enabled && !debugEnabled) {
                     onProjectCompleted(executionEvent.getProject(), true);
                 }
             }
@@ -99,6 +117,10 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
             stopTitleUpdater();
             resetTerminalState();
             resetState();
+            if (instanceRegistered) {
+                ACTIVE_INSTANCE.set(false);
+                instanceRegistered = false;
+            }
         }
     }
 
@@ -110,10 +132,15 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
             stopTitleUpdater();
             resetState();
             reloadConfiguration(session);
+            trace("sessionStarted enabled=" + enabled + " debug=" + debugEnabled + " trace=" + traceEnabled + " totalProjects=" + trackedProjects(session).size());
             if (!enabled) {
                 return;
             }
             sessionActive = true;
+            if (debugEnabled) {
+                runDebugProbe();
+                return;
+            }
             totalProjects = trackedProjects(session).size();
             if (totalProjects > 0) {
                 sessionStartNanos = System.nanoTime();
@@ -233,6 +260,9 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
 
     private void emitSequence(final String payload) {
         System.out.print("\u001B]" + payload + "\u0007");
+        if (debugEnabled) {
+            System.err.println("[wt-progress] emitted sequence: " + payload);
+        }
         System.out.flush();
     }
 
@@ -300,7 +330,7 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
         }
         if (activeProjectStartNanos > 0L) {
             final long activeElapsed = now - activeProjectStartNanos;
-            return activeElapsed > 0L ? activeElapsed : 0L;
+            return Math.max(0L, activeElapsed);
         }
         return 0L;
     }
@@ -364,12 +394,15 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
     }
 
     private void reloadConfiguration(final MavenSession session) {
-        enabled = readBooleanProperty(session, ENABLED_PROPERTY, System.getenv("WT_SESSION") != null);
+        debugEnabled = readBooleanProperty(session, DEBUG_ENABLED_PROPERTY, false);
+        traceEnabled = readBooleanProperty(session, TRACE_ENABLED_PROPERTY, false);
+        enabled = readBooleanProperty(session, ENABLED_PROPERTY, isWindowsTerminalEnvironment()) || debugEnabled;
         includePomProjects = readBooleanProperty(session, INCLUDE_POM_PROJECTS_PROPERTY, false);
         clearOnEnd = readBooleanProperty(session, CLEAR_ON_END_PROPERTY, true);
-        titleEnabled = readBooleanProperty(session, TITLE_ENABLED_PROPERTY, true);
+        titleEnabled = debugEnabled || readBooleanProperty(session, TITLE_ENABLED_PROPERTY, true);
         titlePrefix = readStringProperty(session, TITLE_PREFIX_PROPERTY, "Maven build");
         titleResetValue = readStringProperty(session, TITLE_RESET_VALUE_PROPERTY, "");
+        debugTitle = readStringProperty(session, DEBUG_TITLE_PROPERTY, "WT progress debug");
     }
 
     private boolean readBooleanProperty(final MavenSession session, final String name, final boolean defaultValue) {
@@ -396,6 +429,33 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
             return null;
         }
         return value;
+    }
+
+    private boolean isWindowsTerminalEnvironment() {
+        return hasText(System.getenv("WT_SESSION"))
+            || hasText(System.getenv("WT_PROFILE_ID"))
+            || "Windows_Terminal".equalsIgnoreCase(System.getenv("TERM_PROGRAM"))
+            || "Windows_Terminal".equalsIgnoreCase(System.getProperty("TERM_PROGRAM"));
+    }
+
+    private boolean hasText(final String value) {
+        return value != null && !value.isBlank();
+    }
+
+    private void trace(final String message) {
+        if (traceEnabled) {
+            System.err.println("[wt-progress] " + message);
+        }
+    }
+
+    private void runDebugProbe() {
+        System.err.println("[wt-progress] debug probe enabled; emitting title and progress test sequences");
+        emitProgress(STATE_DEFAULT, 0);
+        emitTitle(debugTitle + " | title probe");
+        emitProgress(STATE_DEFAULT, 50);
+        emitTitle(debugTitle + " | progress probe");
+        emitProgress(STATE_DEFAULT, 100);
+        emitTitle(debugTitle + " | complete");
     }
 
     private String projectKey(final MavenProject project) {

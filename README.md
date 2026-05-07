@@ -85,7 +85,7 @@ Inside Windows Terminal, the tab and taskbar progress should advance in percenta
 
 ### Runtime properties
 
-The extension is meant to be reusable supports a few simple switches through JVM system properties:
+The extension is meant to be reusable and supports a few simple switches through JVM system properties:
 
 | Property                         | Default                       | Meaning                                                            |
 |----------------------------------|-------------------------------|--------------------------------------------------------------------|
@@ -95,12 +95,46 @@ The extension is meant to be reusable supports a few simple switches through JVM
 | `wt.progress.title.enabled`      | `true`                        | Updates terminal title with build percentage and ETA every second. |
 | `wt.progress.title.prefix`       | `Maven build`                 | Prefix text for the generated terminal title.                      |
 | `wt.progress.title.resetValue`   | empty string                  | Value sent through `OSC 0` when the build finishes.                |
+| `wt.progress.debug.enabled`      | `false`                       | Runs a visible probe that exercises title and progress updates.    |
+| `wt.progress.debug.title`        | `WT progress debug`           | Base text used by the debug probe title.                           |
 
-If you need the extension outside Windows Terminal, force it on with:
+If you need the extension outside Windows Terminal, or if your WSL2 shell does not export the Windows Terminal variables into Maven's child process environment, force it on with:
 
 ```powershell
 mvn -Dwt.progress.enabled=true test
 ```
+
+On WSL2, `echo $WT_SESSION` only confirms the shell variable is present in the current shell. Maven and Java only see exported environment variables, so if auto-detection still does not activate, set `wt.progress.enabled=true` explicitly.
+
+### Debug probe mode
+
+To quickly verify that title updates and progress sequences are reaching Windows Terminal, run Maven with the debug probe enabled:
+
+```powershell
+mvn -Dwt.progress.debug.enabled=true validate
+```
+
+The probe emits a few known `OSC 9;4` progress updates and title changes, then resets the title at the end of the build. You can override the visible probe title with `-Dwt.progress.debug.title="My probe"`.
+
+### Trace mode
+
+If you want to confirm that the extension is actually receiving Maven reactor events in WSL2, enable trace logging:
+
+```powershell
+mvn -Dmaven.ext.class.path=target/terminal-progress-eventspy-1.0-SNAPSHOT.jar -Dwt.progress.enabled=true -Dwt.progress.trace.enabled=true install -DskipTests
+```
+
+Trace mode writes `SessionStarted`, `ProjectStarted`, `ProjectSucceeded`, and related event names to `stderr` without changing the normal progress behavior.
+
+### Executable test mode
+
+You can also run the jar directly in a small CLI probe mode:
+
+```powershell
+java -jar target/terminal-progress-eventspy-1.0-SNAPSHOT.jar TestMode setTitle="Hello World" setProgress=50
+```
+
+That command emits an `OSC 0` title update and an `OSC 9;4` progress update, and it prints a short human-readable trace to `stderr`. The mode also supports `setState=hide|default|error` if you want to test the three Windows Terminal progress states.
 
 ## Title reset behavior
 
