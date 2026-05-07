@@ -1,6 +1,11 @@
 package de.arvato.systems.build.progress;
 
 import java.time.Duration;
+import java.io.FileDescriptor;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -56,6 +61,7 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
     private String titleResetValue;
     private String debugTitle;
     private String lastTitle;
+    private OutputStream terminalOutput;
     private ScheduledExecutorService titleUpdater;
 
     @Override
@@ -70,6 +76,7 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
         titlePrefix = "Maven build";
         titleResetValue = "";
         debugTitle = "WT progress debug";
+        terminalOutput = new FileOutputStream(FileDescriptor.out);
     }
 
     @Override
@@ -259,11 +266,16 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
     }
 
     private void emitSequence(final String payload) {
-        System.out.print("\u001B]" + payload + "\u0007");
+        final byte[] bytes = ("\u001B]" + payload + "\u0007").getBytes(StandardCharsets.UTF_8);
+        try {
+            terminalOutput.write(bytes);
+            terminalOutput.flush();
+        } catch (final IOException ex) {
+            throw new IllegalStateException("Failed to write terminal control sequence", ex);
+        }
         if (debugEnabled) {
             System.err.println("[wt-progress] emitted sequence: " + payload);
         }
-        System.out.flush();
     }
 
     private String buildTitle(final long now) {
@@ -477,4 +489,3 @@ public final class WindowsTerminalProgressEventSpy implements EventSpy {
         lastTitle = null;
     }
 }
-
